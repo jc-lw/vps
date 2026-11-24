@@ -101,6 +101,9 @@ echo "服务器 IP: ${SERVER_IP:-你的服务器IP}"
 echo "SOCKS5 地址: ${SERVER_IP:-你的服务器IP}:${PORT}"
 echo "认证方式: 无认证"
 echo
+echo "SOCKS5 协议链接（可直接复制）："
+echo "socks5://${SERVER_IP:-你的服务器IP}:${PORT}"
+echo
 echo "本机测试："
 echo "curl -v -x socks5h://127.0.0.1:${PORT} https://ip.sb"
 echo
