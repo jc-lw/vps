@@ -21,6 +21,7 @@
 #   ORIGIN_PORT      源站 WS 本地端口，默认 18080（只监听 127.0.0.1，不要开放公网）
 #   WS_PATH          WebSocket 路径，默认随机生成并持久化
 #   TUNNEL_PROTOCOL  cloudflared 协议，默认 http2（更稳）；也可填 quic / auto
+#   ROTATE_UUID=1    轮换 UUID 和 WS 路径（节点信息泄露后用，旧链接随即失效）
 
 set -uo pipefail
 
@@ -31,6 +32,7 @@ ENV_WS_PATH="${WS_PATH:-}"
 ENV_REALITY_PORT="${REALITY_PORT:-}"
 ENV_DEST_SNI="${DEST_SNI:-}"
 ENV_TUNNEL_PROTOCOL="${TUNNEL_PROTOCOL:-}"
+ENV_ROTATE_UUID="${ROTATE_UUID:-}"
 SUB_PORT="${SUB_PORT:-8081}"
 
 PREFERRED_HOST=""; ORIGIN_PORT=""; WS_PATH=""
@@ -119,6 +121,12 @@ WS_PATH="${ENV_WS_PATH:-${WS_PATH:-}}"
 REALITY_PORT="${ENV_REALITY_PORT:-${REALITY_PORT:-${PORT:-22233}}}"
 DEST_SNI="${ENV_DEST_SNI:-${DEST_SNI:-apps.apple.com}}"
 TUNNEL_PROTOCOL="${ENV_TUNNEL_PROTOCOL:-${TUNNEL_PROTOCOL:-http2}}"
+
+if [ "$ENV_ROTATE_UUID" = "1" ]; then
+    echo "🔄 ROTATE_UUID=1：正在轮换 UUID 和 WS 路径，旧链接将失效..."
+    UUID=""
+    [ -z "$ENV_WS_PATH" ] && WS_PATH=""
+fi
 
 if [ -z "${UUID:-}" ]; then
     echo "🆕 初次运行或未找到历史记录，正在生成固定的节点参数..."
@@ -327,10 +335,14 @@ proxies:
       short-id: $SHORT_ID
 CLASHEOF
 
+# 必须加引号：链接里有 &，不加引号时 source 这个文件会把 & 当成
+# 后台命令分隔符，PREFERRED_LINK 赋值进不了当前 shell（曾导致
+# 安装脚本最后输出时报 PREFERRED_LINK: unbound variable）。
+# 链接本身不含双引号和 $，用双引号包裹后 cat 出来也能直接复制。
 {
-    echo "TUNNEL_DOMAIN=$TUNNEL_DOMAIN"
-    echo "PREFERRED_LINK=$PREFERRED_LINK"
-    echo "REALITY_LINK=$REALITY_LINK"
+    printf 'TUNNEL_DOMAIN="%s"\n' "$TUNNEL_DOMAIN"
+    printf 'PREFERRED_LINK="%s"\n' "$PREFERRED_LINK"
+    printf 'REALITY_LINK="%s"\n' "$REALITY_LINK"
 } > "$LINKS_FILE"
 chmod 600 "$LINKS_FILE"
 echo "$TUNNEL_DOMAIN" > "$DOMAIN_FILE"
@@ -458,6 +470,7 @@ LOCAL_SUB_URL="http://${SERVER_IP}:${SUB_PORT}/clash.yaml"
 echo ""
 echo "=================================================="
 if [ -n "$TUNNEL_DOMAIN" ]; then
+    PREFERRED_LINK=""; REALITY_LINK=""
     # shellcheck disable=SC1090
     source "$LINKS_FILE"
     echo " Xray VLESS 优选（临时隧道）部署完成！"
