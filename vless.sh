@@ -1,55 +1,52 @@
 #!/bin/bash
 # 基于 https://github.com/jc-lw/vps/blob/main/vless.sh 修改
-# 修改目标：VLESS + WebSocket + TLS，经 Cloudflare CDN 使用优选地址
+# 临时隧道版：不需要自有域名
 #
-# 为什么不能只把原 Reality 节点的地址换成优选地址？
-#   Reality 是直连 VPS 的 TCP 协议，客户端地址必须指向 VPS 本身。
-#   nova28.cf.090227.xyz 是 Cloudflare 优选入口，指向 Cloudflare 边缘节点，
-#   不是你的 VPS。把它填进 Reality 节点，流量会去 Cloudflare，
-#   到不了源站的 Reality 入站，握手必然失败。
-#   优选地址的正确用法是：VLESS-WS-TLS + Cloudflare 代理（橙色云），
-#   客户端「地址」填优选地址，「SNI / Host」仍填你自己托管在
-#   Cloudflare 的域名，Cloudflare 按 SNI/Host 把流量转回你的 VPS。
+# 形态：VLESS + WebSocket + TLS + Cloudflare 临时隧道（TryCloudflare）+ 优选地址
+#   客户端 地址 = nova28.cf.090227.xyz:443（优选地址，可用 PREFERRED_HOST 改）
+#   客户端 SNI / Host = xxxx.trycloudflare.com（cloudflared 自动生成的临时隧道域名）
+#   源站 Xray 只监听 127.0.0.1 的明文 WS，由 cloudflared 主动连出到 Cloudflare，
+#   所以不需要域名、不需要证书、不需要开放 443。
+#   原脚本的 VLESS-Reality 直连保留作备用（默认 22233）。
 #
-# 使用前必须准备：
-#   1. 一个已托管到 Cloudflare 的域名，例如 vless.example.com
-#   2. 在 Cloudflare DNS 里给该域名加 A 记录指向本机公网 IP，
-#      并开启代理（橙色云朵），不能是仅 DNS（灰色云朵）
-#   3. Cloudflare「SSL/TLS 加密模式」选 Full（完全），不要选 Flexible，
-#      也不要选 Full (Strict)：源站用的是自签证书，Strict 会校验失败
-#   4. VPS 放行 443/tcp（优选节点）和 22233/tcp（Reality 直连备用）
+# 重要：临时隧道域名在 cloudflared 每次重启/机器重启后都会变。
+#   本脚本的守护进程会在域名变化时自动重写 Clash 订阅和链接文件，
+#   客户端刷新订阅即可；手动导入的分享链接则需要重新导入。
+#   临时隧道是 Cloudflare 的测试通道，无可用性保证，可能被限速。
 #
 # 用法：
-#   DOMAIN=vless.example.com bash vless-preferred.sh
-#   或直接 bash vless-preferred.sh，按提示输入域名
+#   bash vless-tunnel-preferred.sh
 # 可选环境变量：
-#   PREFERRED_HOST  优选地址，默认 nova28.cf.090227.xyz
-#   WS_PORT         源站/客户端端口，默认 443；
-#                   若 443 被占用可用 Cloudflare 支持的 HTTPS 端口，
-#                   如 8443、2053、2083、2087、2096（客户端端口随之变化）
-#   WS_PATH         WebSocket 路径，默认随机生成并持久化
+#   PREFERRED_HOST   优选地址，默认 nova28.cf.090227.xyz
+#   ORIGIN_PORT      源站 WS 本地端口，默认 18080（只监听 127.0.0.1，不要开放公网）
+#   WS_PATH          WebSocket 路径，默认随机生成并持久化
+#   TUNNEL_PROTOCOL  cloudflared 协议，默认 http2（更稳）；也可填 quic / auto
 
 set -uo pipefail
 
-# ---------- 0. 可调参数 ----------
-# 先只记录环境变量里显式传入的值，默认值等读完持久化记录后再补，
-# 否则重跑时默认值会盖掉上次保存的端口/优选地址等设置。
+# ---------- 0. 参数（环境变量 > 持久化记录 > 默认值） ----------
 ENV_PREFERRED_HOST="${PREFERRED_HOST:-}"
-ENV_DOMAIN="${DOMAIN:-}"
-ENV_WS_PORT="${WS_PORT:-}"
+ENV_ORIGIN_PORT="${ORIGIN_PORT:-}"
 ENV_WS_PATH="${WS_PATH:-}"
 ENV_REALITY_PORT="${REALITY_PORT:-}"
 ENV_DEST_SNI="${DEST_SNI:-}"
+ENV_TUNNEL_PROTOCOL="${TUNNEL_PROTOCOL:-}"
 SUB_PORT="${SUB_PORT:-8081}"
-PREFERRED_HOST=""; DOMAIN=""; WS_PORT=""; WS_PATH=""
-REALITY_PORT=""; DEST_SNI=""
+
+PREFERRED_HOST=""; ORIGIN_PORT=""; WS_PATH=""
+REALITY_PORT=""; DEST_SNI=""; TUNNEL_PROTOCOL=""
+SERVER_IP=""; NODE_NAME=""
 
 VARS_FILE="/usr/local/etc/xray/xray_vars.conf"
 CONFIG_FILE="/usr/local/etc/xray/config.json"
-CERT_DIR="/usr/local/etc/xray/cert"
 SUB_DIR="/usr/local/etc/xray/sub"
+DOMAIN_FILE="/usr/local/etc/xray/tunnel_domain.txt"
+LINKS_FILE="/usr/local/etc/xray/links.txt"
+GEN_BIN="/usr/local/bin/xray-gen-sub.sh"
+RUN_BIN="/usr/local/bin/xray-cloudflared-run.sh"
+LOG_FILE="/var/log/xray-cloudflared.log"
 
-# ---------- 1. 检查 root 权限 ----------
+# ---------- 1. 检查 root、装依赖 ----------
 if [ "$EUID" -ne 0 ]; then
     echo "请使用 root 用户运行此脚本"
     exit 1
@@ -80,8 +77,34 @@ if [ ! -x "/usr/local/bin/xray" ]; then
     exit 1
 fi
 
-# ---------- 2. 读取或生成核心参数（持久化，兼容原脚本的 vars 文件） ----------
-mkdir -p /usr/local/etc/xray "$CERT_DIR" "$SUB_DIR"
+# ---------- 2. 安装 cloudflared（临时隧道客户端） ----------
+case "$(uname -m)" in
+    x86_64|amd64)   CF_ARCH="amd64" ;;
+    aarch64|arm64)  CF_ARCH="arm64" ;;
+    armv7l|armhf)   CF_ARCH="arm" ;;
+    *)
+        echo "错误：不支持的 CPU 架构 $(uname -m)，请手动安装 cloudflared 后重试"
+        exit 1
+        ;;
+esac
+
+echo "正在下载 cloudflared (linux-$CF_ARCH)..."
+TMP_CF="$(mktemp /tmp/cloudflared.XXXXXX)"
+if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH" -o "$TMP_CF" \
+        && [ -s "$TMP_CF" ]; then
+    install -m 0755 "$TMP_CF" /usr/local/bin/cloudflared
+    echo "✅ cloudflared 已安装：$(/usr/local/bin/cloudflared --version 2>/dev/null | head -n 1)"
+elif [ -x /usr/local/bin/cloudflared ]; then
+    echo "⚠️  cloudflared 下载失败，继续使用已安装的版本：$(/usr/local/bin/cloudflared --version 2>/dev/null | head -n 1)"
+else
+    echo "错误：cloudflared 下载失败且本机未安装，临时隧道无法建立。"
+    rm -f "$TMP_CF"
+    exit 1
+fi
+rm -f "$TMP_CF"
+
+# ---------- 3. 读取或生成核心参数（兼容原脚本和自有域名版的 vars） ----------
+mkdir -p /usr/local/etc/xray "$SUB_DIR"
 
 UUID=""; PRIVATE_KEY=""; PUBLIC_KEY=""; SHORT_ID=""; PORT=""
 if [ -f "$VARS_FILE" ]; then
@@ -90,14 +113,12 @@ if [ -f "$VARS_FILE" ]; then
     source "$VARS_FILE"
 fi
 
-# 优先级：环境变量 > 持久化记录 > 默认值
-# 兼容原脚本：Reality 端口原变量名是 PORT
 PREFERRED_HOST="${ENV_PREFERRED_HOST:-${PREFERRED_HOST:-nova28.cf.090227.xyz}}"
-DOMAIN="${ENV_DOMAIN:-${DOMAIN:-}}"
-WS_PORT="${ENV_WS_PORT:-${WS_PORT:-443}}"
+ORIGIN_PORT="${ENV_ORIGIN_PORT:-${ORIGIN_PORT:-18080}}"
 WS_PATH="${ENV_WS_PATH:-${WS_PATH:-}}"
 REALITY_PORT="${ENV_REALITY_PORT:-${REALITY_PORT:-${PORT:-22233}}}"
 DEST_SNI="${ENV_DEST_SNI:-${DEST_SNI:-apps.apple.com}}"
+TUNNEL_PROTOCOL="${ENV_TUNNEL_PROTOCOL:-${TUNNEL_PROTOCOL:-http2}}"
 
 if [ -z "${UUID:-}" ]; then
     echo "🆕 初次运行或未找到历史记录，正在生成固定的节点参数..."
@@ -108,7 +129,6 @@ if [ -z "${PRIVATE_KEY:-}" ] || [ -z "${PUBLIC_KEY:-}" ]; then
     KEYS="$(/usr/local/bin/xray x25519 2>&1)"
     PRIVATE_KEY="$(echo "$KEYS" | grep -iE 'Private' | awk -F ':' '{print $2}' | tr -d ' \r')"
     PUBLIC_KEY="$(echo "$KEYS" | grep -iE 'Public|Password' | awk -F ':' '{print $2}' | tr -d ' \r')"
-
     if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
         echo "提取密钥失败，请检查脚本兼容性。"
         exit 1
@@ -117,28 +137,6 @@ fi
 # 原脚本把 SHORT_ID 写死为公开值；新装改为随机，已有记录则沿用
 [ -z "${SHORT_ID:-}" ] && SHORT_ID="$(openssl rand -hex 4)"
 [ -z "${WS_PATH:-}" ] && WS_PATH="/$(openssl rand -hex 8)"
-
-# ---------- 3. 域名：优选模式必需 ----------
-# 去掉用户可能误输入的协议头、路径和末尾点
-DOMAIN="$(echo "${DOMAIN:-}" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##; s/\.$//')"
-if [ -z "$DOMAIN" ]; then
-    echo ""
-    echo "优选模式需要一个已托管到 Cloudflare 的域名（橙色云代理到本机）。"
-    echo "优选地址 $PREFERRED_HOST 只填在客户端「地址」里，SNI/Host 必须填这个域名。"
-    if [ -r /dev/tty ]; then
-        read -r -p "请输入域名（例如 vless.example.com）: " DOMAIN < /dev/tty
-        DOMAIN="$(echo "$DOMAIN" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##; s/\.$//')"
-    fi
-fi
-if ! echo "$DOMAIN" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'; then
-    echo "错误：域名格式不正确：'$DOMAIN'"
-    echo "用法示例：DOMAIN=vless.example.com bash vless-preferred.sh"
-    exit 1
-fi
-if [ "$DOMAIN" = "$PREFERRED_HOST" ]; then
-    echo "错误：DOMAIN 不能填优选地址本身，要填你自己托管在 Cloudflare 的域名。"
-    exit 1
-fi
 case "$WS_PATH" in
     /*) ;;
     *) WS_PATH="/$WS_PATH" ;;
@@ -147,15 +145,30 @@ if echo "$WS_PATH" | grep -qE '[[:space:]?#]'; then
     echo "错误：WS_PATH 不能包含空格、? 或 #：'$WS_PATH'"
     exit 1
 fi
-case "$WS_PORT" in
-    443|2053|2083|2087|2096|8443) ;;
+case "$TUNNEL_PROTOCOL" in
+    http2|quic|auto) ;;
     *)
-        echo "警告：WS_PORT=$WS_PORT 不是 Cloudflare 支持的 HTTPS 端口"
-        echo "      （443/2053/2083/2087/2096/8443），经 Cloudflare 代理大概率连不上。"
+        echo "错误：TUNNEL_PROTOCOL 只能是 http2 / quic / auto，当前是 '$TUNNEL_PROTOCOL'"
+        exit 1
         ;;
 esac
 
-# 保存参数供下次复用（%q 安全引用，避免特殊字符破坏 vars 文件）
+# 服务器 IP 与地区（沿用原脚本逻辑；每次运行刷新，写入 vars 供守护进程用）
+SERVER_IP="$(curl -fsS --max-time 5 https://api.ipify.org || curl -fsS --max-time 5 https://ipv4.icanhazip.com || true)"
+SERVER_IP="$(echo "$SERVER_IP" | tr -d ' \r\n')"
+[ -z "$SERVER_IP" ] && SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+
+echo "正在获取服务器所在地区及城市..."
+NODE_NAME="$(curl -fsS --max-time 5 'http://ip-api.com/json/?lang=zh-CN' | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    print(f\"{data.get('country', '未知国家')}：{data.get('city', '未知城市')} VLESS\")
+except Exception:
+    print('未知地区 VLESS')
+" 2>/dev/null || echo '未知地区 VLESS')"
+[ -z "$NODE_NAME" ] && NODE_NAME="未知地区 VLESS"
+
 {
     printf 'UUID=%q\n' "$UUID"
     printf 'PRIVATE_KEY=%q\n' "$PRIVATE_KEY"
@@ -163,45 +176,29 @@ esac
     printf 'SHORT_ID=%q\n' "$SHORT_ID"
     printf 'REALITY_PORT=%q\n' "$REALITY_PORT"
     printf 'DEST_SNI=%q\n' "$DEST_SNI"
-    printf 'DOMAIN=%q\n' "$DOMAIN"
     printf 'WS_PATH=%q\n' "$WS_PATH"
-    printf 'WS_PORT=%q\n' "$WS_PORT"
+    printf 'ORIGIN_PORT=%q\n' "$ORIGIN_PORT"
+    printf 'TUNNEL_PROTOCOL=%q\n' "$TUNNEL_PROTOCOL"
     printf 'PREFERRED_HOST=%q\n' "$PREFERRED_HOST"
+    printf 'SERVER_IP=%q\n' "$SERVER_IP"
+    printf 'NODE_NAME=%q\n' "$NODE_NAME"
+    printf 'SUB_PORT=%q\n' "$SUB_PORT"
 } > "$VARS_FILE"
 chmod 600 "$VARS_FILE"
 echo "✅ 参数已固化保存至 $VARS_FILE"
 
-# ---------- 4. 源站自签证书（Cloudflare Full 模式回源用） ----------
-CERT_FILE="$CERT_DIR/cert.pem"
-KEY_FILE="$CERT_DIR/key.pem"
-CERT_MARKER="$CERT_DIR/domain.txt"
-if [ ! -f "$CERT_FILE" ] || [ ! -f "$KEY_FILE" ] || [ "$(cat "$CERT_MARKER" 2>/dev/null)" != "$DOMAIN" ]; then
-    echo "正在为 $DOMAIN 生成源站自签证书..."
-    if ! openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 \
-            -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN" 2>/dev/null; then
-        # 老版本 openssl 不支持 -addext 时退回无 SAN 的写法
-        openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 \
-            -subj "/CN=$DOMAIN" 2>/dev/null
-    fi
-    echo "$DOMAIN" > "$CERT_MARKER"
-    chmod 644 "$CERT_FILE"
-    chmod 600 "$KEY_FILE"
-fi
-
-# ---------- 5. 写入 Xray 配置 ----------
-# 入站 1：VLESS-WS-TLS（优选节点，客户端经优选地址 + Cloudflare 到这里）
-# 入站 2：原脚本的 VLESS-Reality 直连，保留作备用，优选入口失效时可切回。
-#         不需要的话删掉第二个 inbound，并删掉订阅里第二个节点。
+# ---------- 4. 写入 Xray 配置 ----------
+# 入站 1：VLESS-WS 明文，只监听 127.0.0.1，外部只能经临时隧道进来；
+#         不设 host 校验，因为临时隧道域名每次重启都会变，靠随机 WS_PATH 把关。
+# 入站 2：原脚本的 VLESS-Reality 直连，保留作备用。
 cat > "$CONFIG_FILE" <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
     {
-      "tag": "vless-ws-preferred",
-      "listen": "0.0.0.0",
-      "port": $WS_PORT,
+      "tag": "vless-ws-tunnel",
+      "listen": "127.0.0.1",
+      "port": $ORIGIN_PORT,
       "protocol": "vless",
       "settings": {
         "clients": [ { "id": "$UUID" } ],
@@ -209,17 +206,10 @@ cat > "$CONFIG_FILE" <<EOF
       },
       "streamSettings": {
         "network": "ws",
-        "security": "tls",
-        "tlsSettings": {
-          "alpn": ["http/1.1"],
-          "certificates": [
-            { "certificateFile": "$CERT_FILE", "keyFile": "$KEY_FILE" }
-          ]
-        },
+        "security": "none",
         "wsSettings": {
           "acceptProxyProtocol": false,
-          "path": "$WS_PATH",
-          "host": "$DOMAIN"
+          "path": "$WS_PATH"
         }
       },
       "sniffing": {
@@ -267,56 +257,27 @@ if ! /usr/local/bin/xray run -test -config "$CONFIG_FILE"; then
     exit 1
 fi
 
-# 若本机防火墙处于启用状态，顺手放行端口（没启用则跳过，不强行开启）
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "$WS_PORT/tcp" >/dev/null 2>&1 || true
-    ufw allow "$REALITY_PORT/tcp" >/dev/null 2>&1 || true
-    ufw allow "$SUB_PORT/tcp" >/dev/null 2>&1 || true
+# ---------- 5. 订阅/链接生成器（隧道域名变化时自动重写） ----------
+cat > "$GEN_BIN" <<'GENEOF'
+#!/bin/bash
+# 用法：xray-gen-sub.sh <临时隧道域名>
+# 根据持久化参数 + 当前隧道域名，重写 Clash 订阅、分享链接和域名记录。
+set -uo pipefail
+
+TUNNEL_DOMAIN="${1:-}"
+VARS_FILE="${VARS_FILE:-/usr/local/etc/xray/xray_vars.conf}"
+SUB_DIR="${SUB_DIR:-/usr/local/etc/xray/sub}"
+DOMAIN_FILE="${DOMAIN_FILE:-/usr/local/etc/xray/tunnel_domain.txt}"
+LINKS_FILE="${LINKS_FILE:-/usr/local/etc/xray/links.txt}"
+
+if ! echo "$TUNNEL_DOMAIN" | grep -qE '^[a-z0-9-]+\.trycloudflare\.com$'; then
+    echo "xray-gen-sub: 隧道域名格式不正确：'$TUNNEL_DOMAIN'" >&2
+    exit 1
 fi
-if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="$WS_PORT/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port="$REALITY_PORT/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port="$SUB_PORT/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --reload >/dev/null 2>&1 || true
-fi
+# shellcheck disable=SC1090
+source "$VARS_FILE"
+mkdir -p "$SUB_DIR" "$(dirname "$DOMAIN_FILE")"
 
-# ---------- 6. 重启 Xray 服务 ----------
-echo "正在启动 Xray 服务..."
-systemctl daemon-reload
-systemctl enable xray
-systemctl restart xray
-sleep 2
-
-# ---------- 7. 获取服务器 IP 与地区（沿用原脚本逻辑） ----------
-SERVER_IP="$(curl -fsS --max-time 5 https://api.ipify.org || curl -fsS --max-time 5 https://ipv4.icanhazip.com || true)"
-SERVER_IP="$(echo "$SERVER_IP" | tr -d ' \r\n')"
-[ -z "$SERVER_IP" ] && SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-
-echo "正在获取服务器所在地区及城市..."
-NODE_NAME="$(curl -fsS --max-time 5 'http://ip-api.com/json/?lang=zh-CN' | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    print(f\"{data.get('country', '未知国家')}：{data.get('city', '未知城市')} VLESS\")
-except Exception:
-    print('未知地区 VLESS')
-" 2>/dev/null || echo '未知地区 VLESS')"
-
-# 域名解析提醒：若域名直接解析到本机 IP，多半没开橙色云代理
-DOMAIN_IP="$(python3 -c "
-import socket, sys
-try:
-    print(socket.gethostbyname(sys.argv[1]))
-except Exception:
-    pass
-" "$DOMAIN" 2>/dev/null || true)"
-if [ -n "$DOMAIN_IP" ] && [ "$DOMAIN_IP" = "$SERVER_IP" ]; then
-    echo "⚠️  $DOMAIN 当前直接解析到本机 IP $SERVER_IP，看起来没开 Cloudflare 代理。"
-    echo "    请在 Cloudflare DNS 里把这条 A 记录的云朵点成橙色（已代理），否则优选地址连不进来。"
-fi
-
-# ---------- 8. 生成分享链接 ----------
-# 关键：地址 = 优选地址，SNI / Host = 自己的域名，path 必须与源站一致
 WS_PATH_ENCODED="$(python3 -c "
 import sys, urllib.parse
 print(urllib.parse.quote(sys.argv[1], safe=''))
@@ -324,34 +285,32 @@ print(urllib.parse.quote(sys.argv[1], safe=''))
 PREFERRED_NAME_ENCODED="$(python3 -c "
 import sys, urllib.parse
 print(urllib.parse.quote(sys.argv[1], safe=''))
-" "$NODE_NAME 优选")"
+" "$NODE_NAME 优选隧道")"
 REALITY_NAME_ENCODED="$(python3 -c "
 import sys, urllib.parse
 print(urllib.parse.quote(sys.argv[1], safe=''))
 " "$NODE_NAME Reality直连")"
 
-PREFERRED_LINK="vless://${UUID}@${PREFERRED_HOST}:${WS_PORT}?encryption=none&security=tls&sni=${DOMAIN}&fp=chrome&type=ws&host=${DOMAIN}&path=${WS_PATH_ENCODED}#${PREFERRED_NAME_ENCODED}"
+# 关键：地址 = 优选地址，SNI / Host = 临时隧道域名，path 与源站一致
+PREFERRED_LINK="vless://${UUID}@${PREFERRED_HOST}:443?encryption=none&security=tls&sni=${TUNNEL_DOMAIN}&fp=chrome&type=ws&host=${TUNNEL_DOMAIN}&path=${WS_PATH_ENCODED}#${PREFERRED_NAME_ENCODED}"
 REALITY_LINK="vless://${UUID}@${SERVER_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DEST_SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#${REALITY_NAME_ENCODED}"
 
-# ---------- 9. 本地 Clash 订阅服务（沿用原脚本，节点改为优选在前） ----------
-echo "正在配置本地 Clash 订阅服务..."
-mkdir -p "$SUB_DIR"
-cat > "$SUB_DIR/clash.yaml" <<EOF
+cat > "$SUB_DIR/clash.yaml" <<CLASHEOF
 proxies:
-  - name: "$NODE_NAME 优选"
+  - name: "$NODE_NAME 优选隧道"
     type: vless
     server: $PREFERRED_HOST
-    port: $WS_PORT
+    port: 443
     uuid: $UUID
     network: ws
     tls: true
     udp: true
-    servername: $DOMAIN
+    servername: $TUNNEL_DOMAIN
     client-fingerprint: chrome
     ws-opts:
       path: "$WS_PATH"
       headers:
-        Host: $DOMAIN
+        Host: $TUNNEL_DOMAIN
   - name: "$NODE_NAME Reality直连"
     type: vless
     server: $SERVER_IP
@@ -366,6 +325,87 @@ proxies:
     reality-opts:
       public-key: $PUBLIC_KEY
       short-id: $SHORT_ID
+CLASHEOF
+
+{
+    echo "TUNNEL_DOMAIN=$TUNNEL_DOMAIN"
+    echo "PREFERRED_LINK=$PREFERRED_LINK"
+    echo "REALITY_LINK=$REALITY_LINK"
+} > "$LINKS_FILE"
+chmod 600 "$LINKS_FILE"
+echo "$TUNNEL_DOMAIN" > "$DOMAIN_FILE"
+GENEOF
+chmod 0755 "$GEN_BIN"
+
+# ---------- 6. cloudflared 守护进程包装器 ----------
+cat > "$RUN_BIN" <<'WRAPEOF'
+#!/bin/bash
+# 启动临时隧道，解析出 trycloudflare 域名后自动更新订阅，再常驻等待。
+set -uo pipefail
+
+VARS_FILE="${VARS_FILE:-/usr/local/etc/xray/xray_vars.conf}"
+DOMAIN_FILE="${DOMAIN_FILE:-/usr/local/etc/xray/tunnel_domain.txt}"
+LOG_FILE="${LOG_FILE:-/var/log/xray-cloudflared.log}"
+GEN_BIN="${GEN_BIN:-/usr/local/bin/xray-gen-sub.sh}"
+CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}"
+
+# shellcheck disable=SC1090
+source "$VARS_FILE"
+ORIGIN_PORT="${ORIGIN_PORT:-18080}"
+TUNNEL_PROTOCOL="${TUNNEL_PROTOCOL:-http2}"
+
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$DOMAIN_FILE")"
+# 旧域名随旧进程一起失效，先删掉，避免订阅里留着连不上的地址被误用
+rm -f "$DOMAIN_FILE"
+: > "$LOG_FILE"
+
+"$CLOUDFLARED_BIN" tunnel --no-autoupdate \
+    --protocol "$TUNNEL_PROTOCOL" \
+    --url "http://127.0.0.1:$ORIGIN_PORT" >>"$LOG_FILE" 2>&1 &
+CF_PID=$!
+
+trap 'kill "$CF_PID" 2>/dev/null; exit 0' TERM INT
+
+FOUND=""
+for _ in $(seq 1 90); do
+    if ! kill -0 "$CF_PID" 2>/dev/null; then
+        echo "cloudflared 已退出，日志见 $LOG_FILE" >&2
+        wait "$CF_PID"
+        exit $?
+    fi
+    FOUND="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's#https://##')"
+    if [ -n "$FOUND" ]; then
+        echo "临时隧道域名：$FOUND"
+        "$GEN_BIN" "$FOUND" || echo "警告：订阅生成失败" >&2
+        break
+    fi
+    sleep 1
+done
+if [ -z "$FOUND" ]; then
+    echo "警告：90 秒内未解析到临时隧道域名，日志见 $LOG_FILE" >&2
+fi
+
+wait "$CF_PID"
+exit $?
+WRAPEOF
+chmod 0755 "$RUN_BIN"
+
+# ---------- 7. systemd 服务 ----------
+cat > /etc/systemd/system/xray-cloudflared.service <<EOF
+[Unit]
+Description=Cloudflare Quick Tunnel for Xray VLESS-WS
+After=network-online.target xray.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=$RUN_BIN
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
 EOF
 
 cat > /etc/systemd/system/xray-sub.service <<EOF
@@ -384,39 +424,78 @@ Restart=always
 WantedBy=multi-user.target
 EOF
 
+# 防火墙：只放行 Reality 和订阅；源站 WS 在 127.0.0.1，不开放，443 也不需要
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "$REALITY_PORT/tcp" >/dev/null 2>&1 || true
+    ufw allow "$SUB_PORT/tcp" >/dev/null 2>&1 || true
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="$REALITY_PORT/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="$SUB_PORT/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+
+echo "正在启动 Xray、临时隧道和订阅服务..."
 systemctl daemon-reload
-systemctl enable xray-sub
+systemctl enable xray xray-cloudflared xray-sub
+systemctl restart xray
+systemctl restart xray-cloudflared
 systemctl restart xray-sub
+
+# ---------- 8. 等待临时隧道域名生成 ----------
+echo "正在等待 Cloudflare 分配临时隧道域名（最多 90 秒）..."
+TUNNEL_DOMAIN=""
+for _ in $(seq 1 90); do
+    if [ -s "$DOMAIN_FILE" ] && [ -s "$LINKS_FILE" ]; then
+        TUNNEL_DOMAIN="$(cat "$DOMAIN_FILE")"
+        break
+    fi
+    sleep 1
+done
+
 LOCAL_SUB_URL="http://${SERVER_IP}:${SUB_PORT}/clash.yaml"
 
-# ---------- 10. 输出信息 ----------
 echo ""
 echo "=================================================="
-echo " Xray VLESS 优选（WS+TLS+Cloudflare）部署完成！"
+if [ -n "$TUNNEL_DOMAIN" ]; then
+    # shellcheck disable=SC1090
+    source "$LINKS_FILE"
+    echo " Xray VLESS 优选（临时隧道）部署完成！"
+    echo "=================================================="
+    echo "临时隧道域名       : $TUNNEL_DOMAIN"
+    echo "优选地址 (Address) : $PREFERRED_HOST"
+    echo "连接端口 (Port)    : 443"
+    echo "SNI / Host         : $TUNNEL_DOMAIN"
+    echo "WebSocket 路径     : $WS_PATH"
+    echo "用户 ID (UUID)     : $UUID"
+    echo "生成节点名称       : $NODE_NAME 优选隧道"
+    echo "=================================================="
+    echo "Xray 运行状态      : $(systemctl is-active xray 2>/dev/null || echo unknown)"
+    echo "临时隧道状态       : $(systemctl is-active xray-cloudflared 2>/dev/null || echo unknown)"
+    echo "本地订阅服务状态   : $(systemctl is-active xray-sub 2>/dev/null || echo unknown)"
+    echo "=================================================="
+    echo -e "👉 \033[33mClash 本地订阅链接（域名变了会自动更新，客户端刷新即可）:\033[0m"
+    echo -e "\033[36m$LOCAL_SUB_URL\033[0m"
+    echo "   ⚠️ 订阅是明文 HTTP 且地址可猜，里面含 UUID；不用时建议关掉："
+    echo "      systemctl disable --now xray-sub，并封掉 $SUB_PORT 端口"
+    echo ""
+    echo -e "👉 \033[33m优选隧道节点分享链接 (小火箭 / V2rayN):\033[0m"
+    echo -e "\033[32m$PREFERRED_LINK\033[0m"
+    echo ""
+    echo -e "👉 \033[33mReality 直连备用链接:\033[0m"
+    echo -e "\033[32m$REALITY_LINK\033[0m"
+    echo "=================================================="
+    echo "⚠️ 临时隧道域名在重启后会变：用订阅的刷新一下就行；"
+    echo "   手动导入链接的，重启后重新运行本脚本或查看 $LINKS_FILE 拿新链接。"
+else
+    echo " ⚠️ 临时隧道域名暂未生成，Reality 直连不受影响。"
+    echo "=================================================="
+    echo "请查看隧道日志排查：tail -n 50 $LOG_FILE"
+    echo "常见原因：VPS 出站被拦（cloudflared 需连 Cloudflare 7844 端口）、"
+    echo "          临时隧道被限速、网络无法访问 Cloudflare。"
+    echo "修复后重启隧道：systemctl restart xray-cloudflared"
+    echo "然后查看新链接：cat $LINKS_FILE"
+    echo "Xray 运行状态      : $(systemctl is-active xray 2>/dev/null || echo unknown)"
+    echo "临时隧道状态       : $(systemctl is-active xray-cloudflared 2>/dev/null || echo unknown)"
+fi
 echo "=================================================="
-echo "优选地址 (Address) : $PREFERRED_HOST"
-echo "连接端口 (Port)    : $WS_PORT"
-echo "SNI / Host         : $DOMAIN"
-echo "WebSocket 路径     : $WS_PATH"
-echo "用户 ID (UUID)     : $UUID"
-echo "生成节点名称       : $NODE_NAME 优选"
-echo "--------------------------------------------------"
-echo "源站域名应解析到   : $SERVER_IP（Cloudflare A 记录，橙色云代理）"
-echo "Cloudflare 加密模式: Full（完全），不要用 Flexible / Full (Strict)"
-echo "=================================================="
-echo "Xray 运行状态      : $(systemctl is-active xray 2>/dev/null || echo unknown)"
-echo "本地订阅服务状态   : $(systemctl is-active xray-sub 2>/dev/null || echo unknown)"
-echo "=================================================="
-echo -e "👉 \033[33mClash 本地订阅链接:\033[0m"
-echo -e "\033[36m$LOCAL_SUB_URL\033[0m"
-echo "   ⚠️ 订阅是明文 HTTP 且地址可猜，里面含 UUID；不用时建议关掉："
-echo "      systemctl disable --now xray-sub，并封掉 $SUB_PORT 端口"
-echo ""
-echo -e "👉 \033[33m优选节点分享链接 (小火箭 / V2rayN):\033[0m"
-echo -e "\033[32m$PREFERRED_LINK\033[0m"
-echo ""
-echo -e "👉 \033[33mReality 直连备用链接:\033[0m"
-echo -e "\033[32m$REALITY_LINK\033[0m"
-echo "=================================================="
-echo "连不上时先查：①域名橙色云是否开启 ②加密模式是否 Full"
-echo "              ③VPS 是否放行 $WS_PORT/tcp ④客户端 SNI/Host 是否为 $DOMAIN"
